@@ -126,6 +126,16 @@
   .warn { background: #fff4e5; border-radius: 12px; padding: 10px 14px; color: #9a5b00; margin-top: 8px; }
   .note { background: var(--soft); border-radius: 12px; padding: 10px 14px; font-size: 0.95rem; margin-top: 10px; }
 
+  /* กราฟเงินโต + ราคาอัตโนมัติ */
+  .chart { margin: 10px 0 4px; }
+  .chart-svg { width: 100%; height: auto; display: block; }
+  .chart-svg .ax { font-size: 17px; fill: #8a929b; }
+  .chart.mini { margin: 8px 0 0; max-width: 420px; }
+  .range-chips { margin: 4px 0 0; }
+  .chart-legend { display: flex; gap: 16px; color: #6b737c; }
+  .chart-legend i { display: inline-block; width: 18px; height: 4px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .chart-legend i.dash { background: repeating-linear-gradient(90deg, #9aa3ad 0 6px, transparent 6px 10px); }
+  .auto-line { font-size: .92rem; margin-top: 6px; line-height: 1.5; }
   /* ลงทุน */
   .holding { border-left: 6px solid var(--blue); }
   .h-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
@@ -282,6 +292,16 @@ const RISK = {
   3: { label: "เสี่ยงสูง", color: "#e5484d" },
 };
 
+// อัปเดตมูลค่าอัตโนมัติ: มูลค่า = จำนวนหน่วย × ราคา (หุ้นอเมริกาคูณค่าเงินดอลลาร์อีกที)
+// ราคามาจาก Google Sheet ที่เชื่อมไว้ (google-sheet/Prices.gs)
+const MARKETS = {
+  thfund: { emoji: "📊", name: "กองทุนไทย", cur: "THB", unit: "หน่วย" },
+  us: { emoji: "🇺🇸", name: "หุ้น/ETF อเมริกา", cur: "USD", unit: "หุ้น" },
+};
+const FX_CODE = "USDTHB";
+const PRICE_EVERY_MS = 60 * 60 * 1000;   // ขอราคาใหม่ได้ชั่วโมงละครั้ง (กดปุ่มดึงราคาเองได้ตลอด)
+const PRICE_KEEP_DAYS = 800;             // เก็บประวัติราคาในเครื่องย้อนหลังกี่วัน
+
 const STORAGE_KEY = `money-book-${KID_ID}`;
 
 // =====================================================================
@@ -331,7 +351,7 @@ function hashPin(pin, salt) {
 let db = null;
 let storageOK = true;
 let unlocked = false;
-const ui = { tab: "home", month: thisMonth() };
+const ui = { tab: "home", month: thisMonth(), chartRange: "all" };
 
 function loadDB() {
   try {
@@ -412,9 +432,14 @@ function sheetPayload(p) {
   const holdings = p.holdings.map((h) => {
     const type = INVEST_TYPES.find((x) => x.id === h.type) || INVEST_TYPES[INVEST_TYPES.length - 1];
     const last = h.history && h.history.length ? h.history[h.history.length - 1].date : h.start;
-    return [h.name, type.name, RISK[type.risk].label, h.cost, h.value, last || ""];
+    const auto = isAuto(h);
+    return [h.name, type.name, RISK[type.risk].label, h.cost, h.value, last || "",
+      auto ? h.code : "", auto ? h.market : "", auto ? h.units || 0 : ""];
   });
-  return { kidId: KID_ID, log, wallets, holdings };
+  // ประวัติมูลค่า (แท็บ ประวัติมูลค่า ในชีต ใช้วาดกราฟ)
+  const history = [];
+  p.holdings.forEach((h) => (h.history || []).forEach((pt) => history.push([h.name, pt.date, pt.value, pt.cost ?? ""])));
+  return { kidId: KID_ID, log, wallets, holdings, history };
 }
 
 // ส่งหลังบันทึกไปแล้ว 3 วินาที (บันทึกติดกันหลายครั้งจะส่งครั้งเดียว)
@@ -457,6 +482,137 @@ async function sendToSheet() {
     if (unlocked && ui.tab === "settings" && $("modal").classList.contains("hidden")) render();
   }
   return ok;
+}
+
+// =====================================================================
+//  ราคาอัตโนมัติ (ขอจาก Google Sheet แล้วเก็บไว้ในเครื่อง ใช้ได้แม้ไม่มีเน็ต)
+//  ส่งไปแค่รายการรหัสที่ต้องการราคา ไม่ได้ส่งข้อมูลเงินของลูก
+// =====================================================================
+const PRICE_KEY = STORAGE_KEY + "-prices";
+let priceCache = loadPrices();
+let priceBusy = false;
+
+function loadPrices() {
+  try {
+    const c = JSON.parse(localStorage.getItem(PRICE_KEY));
+    if (c && c.hist && c.now) return c;
+  } catch (e) { /* เริ่มใหม่ */ }
+  return { at: 0, now: {}, hist: {}, err: "" };
+}
+function savePrices() {
+  try { localStorage.setItem(PRICE_KEY, JSON.stringify(priceCache)); } catch (e) { /* ไม่เป็นไร */ }
+}
+const isAuto = (h) => !!(h && MARKETS[h.market] && h.code);
+const normCode = (s) => String(s || "").trim().toUpperCase().replace(/[^A-Z0-9.\-]/g, "").slice(0, 30);
+const round2 = (n) => Math.round(n * 100) / 100;
+const fmtUnits = (n) => (Number(n) || 0).toLocaleString("th-TH", { maximumFractionDigits: 4 });
+function nextDay(iso) {
+  const d = new Date(iso + "T12:00:00Z");
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+// ราคาทุกวันที่มีของรหัสนี้ เรียงตามวันที่ [[date, price], ...] (รวมราคาล่าสุด)
+function priceSeries(code) {
+  const m = Object.assign({}, priceCache.hist[code] || {});
+  const n = priceCache.now[code];
+  if (n && n.price > 0 && n.date) m[n.date] = n.price;
+  return Object.keys(m).sort().map((d) => [d, m[d]]);
+}
+// ราคา ณ วันที่ date = ราคาล่าสุดที่ไม่เกินวันนั้น (วันหยุดใช้ราคาวันก่อนหน้า)
+function priceAt(series, date) {
+  let p = null;
+  for (let i = 0; i < series.length && series[i][0] <= date; i++) p = series[i][1];
+  return p;
+}
+function latestPrice(code) {
+  const s = priceSeries(code);
+  return s.length ? { price: s[s.length - 1][1], date: s[s.length - 1][0] } : null;
+}
+// มูลค่าเป็นบาทของ units หน่วย ณ วันที่ date (ยังไม่มีราคา = null)
+function unitValue(h, units, date, S) {
+  const price = priceAt(S.own, date);
+  if (price === null) return null;
+  let fx = 1;
+  if (MARKETS[h.market].cur === "USD") {
+    fx = priceAt(S.fx, date);
+    if (fx === null) return null;
+  }
+  return round2((Number(units) || 0) * price * fx);
+}
+// จดมูลค่าของวันนี้ (หรือวันที่ date) ลงประวัติ วันละ 1 จุด วันเดียวกันเขียนทับ
+function addPoint(h, date = todayISO()) {
+  h.history = (h.history || []).filter((x) => x.date !== date);
+  const pt = { date, value: round2(h.value), cost: round2(h.cost) };
+  if (isAuto(h)) pt.units = Number(h.units) || 0;
+  h.history.push(pt);
+  h.history.sort((a, b) => a.date.localeCompare(b.date));
+}
+// คิดมูลค่าใหม่จากราคาที่มีในเครื่อง + เติมวันที่ไม่ได้เปิดแอป คืน true ถ้ามีอะไรเปลี่ยน
+function applyPrices(p) {
+  const today = todayISO();
+  const fx = priceSeries(FX_CODE);
+  let changed = false;
+  p.holdings.filter(isAuto).forEach((h) => {
+    const own = priceSeries(h.code);
+    if (!own.length) return;
+    const S = { own, fx };
+    h.history = h.history || [];
+    const before = JSON.stringify([h.value, h.history[h.history.length - 1]]);
+    // เติมวันที่ขาด: ใช้จำนวนหน่วยของจุดสุดท้าย (หน่วยเปลี่ยนได้ผ่านแอปเท่านั้น และทุกครั้งจะจดจุดใหม่ไว้)
+    const last = h.history[h.history.length - 1];
+    if (last && last.units !== undefined && last.date < today) {
+      let d = nextDay(last.date);
+      if (d < own[0][0]) d = own[0][0];
+      for (; d < today; d = nextDay(d)) {
+        const v = unitValue(h, last.units, d, S);
+        if (v !== null) { h.history.push({ date: d, value: v, cost: last.cost ?? round2(h.cost), units: last.units }); changed = true; }
+      }
+    }
+    const v = unitValue(h, h.units, today, S);
+    if (v !== null) {
+      h.value = v;
+      addPoint(h, today);
+    }
+    if (JSON.stringify([h.value, h.history[h.history.length - 1]]) !== before) changed = true;
+  });
+  return changed;
+}
+// ขอราคาจากชีต (force = กดปุ่มเอง ไม่ต้องรอครบชั่วโมง) คืน true เมื่อได้ราคาใหม่
+async function fetchPrices(force) {
+  if (!db || !unlocked) return false;
+  const p = cur();
+  const autos = p.holdings.filter(isAuto);
+  if (!autos.length) return false;
+  if (applyPrices(p)) save();
+  if (!sync.url || !navigator.onLine || priceBusy) return false;
+  if (!force && Date.now() - (priceCache.at || 0) < PRICE_EVERY_MS) return false;
+  priceBusy = true;
+  try {
+    const since = autos.map((h) => (h.history && h.history.length ? h.history[h.history.length - 1].date : h.start) || todayISO()).sort()[0];
+    const codes = [...new Map(autos.map((h) => [h.code, { code: h.code, market: h.market }])).values()];
+    const r = await postToSheet({ action: "prices", codes, since });
+    const floor = new Date(Date.now() - PRICE_KEEP_DAYS * 864e5).toISOString().slice(0, 10);
+    Object.entries(r.history || {}).forEach(([code, rows]) => {
+      const m = (priceCache.hist[code] = priceCache.hist[code] || {});
+      (rows || []).forEach(([d, v]) => { if (typeof d === "string" && Number(v) > 0) m[d] = Number(v); });
+      Object.keys(m).forEach((d) => { if (d < floor) delete m[d]; });
+    });
+    Object.entries(r.prices || {}).forEach(([code, x]) => {
+      if (x && Number(x.price) > 0 && x.date) priceCache.now[code] = { price: Number(x.price), date: String(x.date), currency: x.currency };
+    });
+    priceCache.at = Date.now();
+    priceCache.err = "";
+    savePrices();
+    if (applyPrices(p)) save();
+    return true;
+  } catch (e) {
+    priceCache.err = String((e && e.message) || e);
+    savePrices();
+    return false;
+  } finally {
+    priceBusy = false;
+    if (unlocked && $("modal").classList.contains("hidden")) render();
+  }
 }
 
 // ขอรหัสผู้ปกครองก่อนทำบางอย่าง
@@ -624,6 +780,7 @@ function unlockApp() {
   unlocked = true;
   hidePinPad();
   render();
+  fetchPrices(false);
 }
 function forgotPin() {
   showPinPad({
@@ -960,12 +1117,125 @@ function txRow(p, t, withDelete) {
 }
 
 // ---------- ลงทุน ----------
+const CHART_RANGES = [
+  { id: "1m", label: "1 เดือน", days: 30 },
+  { id: "3m", label: "3 เดือน", days: 91 },
+  { id: "1y", label: "1 ปี", days: 365 },
+  { id: "all", label: "ทั้งหมด", days: 0 },
+];
+function rangeStart(id) {
+  const r = CHART_RANGES.find((x) => x.id === id);
+  if (!r || !r.days) return "";
+  return new Date(Date.now() - r.days * 864e5).toISOString().slice(0, 10);
+}
+// มูลค่ารวมและเงินต้นรวมรายวัน [{date, value, cost}] ของการลงทุนที่ให้มา
+// แต่ละตัวใช้จุดล่าสุดที่มี ณ วันนั้น วันนี้ใช้ตัวเลขปัจจุบันของการ์ด
+function growthSeries(holdings, range) {
+  const today = todayISO();
+  const lines = holdings.map((h) => {
+    const pts = (h.history || []).filter((x) => x.date && x.date <= today).slice().sort((a, b) => a.date.localeCompare(b.date));
+    // จุดเก่าที่ยังไม่มีเงินต้น ใช้เงินต้นของจุดถัดไป (หรือเงินต้นปัจจุบัน)
+    let c = round2(h.cost);
+    for (let i = pts.length - 1; i >= 0; i--) {
+      if (typeof pts[i].cost === "number") c = pts[i].cost;
+      else pts[i] = { ...pts[i], cost: c };
+    }
+    return { h, pts };
+  }).filter((x) => x.pts.length);
+  if (!lines.length) return [];
+  const days = new Set([today]);
+  lines.forEach((l) => l.pts.forEach((x) => days.add(x.date)));
+  const all = [...days].sort();
+  const from = rangeStart(range);
+  if (from && from > all[0]) days.add(from);
+  const out = [];
+  [...days].sort().forEach((d) => {
+    if (from && d < from) return;
+    let value = 0, cost = 0, any = false;
+    lines.forEach(({ h, pts }) => {
+      if (d === today) { if (pts[0].date <= d) { value += h.value; cost += h.cost; any = true; } return; }
+      let p = null;
+      for (let i = 0; i < pts.length && pts[i].date <= d; i++) p = pts[i];
+      if (p) { value += p.value; cost += p.cost; any = true; }
+    });
+    if (any) out.push({ date: d, value: round2(value), cost: round2(cost) });
+  });
+  return out;
+}
+// กราฟเส้น SVG: เส้นมูลค่า + เส้นเงินต้น (ประ) ระบายพื้นที่ระหว่างสองเส้น
+function lineChart(series, { mini = false } = {}) {
+  if (series.length < 2) return "";
+  const W = 600, H = mini ? 110 : 230;
+  const L = mini ? 4 : 96, R = mini ? 4 : 14, T = 12, B = mini ? 8 : 30;
+  const tm = (d) => new Date(d + "T12:00:00Z").getTime();
+  const t0 = tm(series[0].date), t1 = tm(series[series.length - 1].date);
+  const vals = series.flatMap((s) => [s.value, s.cost]);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const padY = (hi - lo) * 0.12 || Math.max(1, hi * 0.05);
+  lo -= padY; hi += padY;
+  if (lo < 0 && Math.min(...vals) >= 0) lo = 0;
+  const x = (d) => L + ((tm(d) - t0) / Math.max(1, t1 - t0)) * (W - L - R);
+  const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  const pts = (k) => series.map((s) => `${x(s.date).toFixed(1)},${y(s[k]).toFixed(1)}`);
+  const last = series[series.length - 1];
+  const up = last.value >= last.cost;
+  const col = up ? "#2e9e5b" : "#e5484d";
+  const area = pts("value").concat(pts("cost").reverse()).join(" ");
+  const lastX = x(last.date), lastY = y(last.value);
+  const axis = mini ? "" : `
+    <text x="${L - 8}" y="${y(hi - padY) + 5}" text-anchor="end" class="ax">${fmt(Math.round(hi - padY))}</text>
+    <text x="${L - 8}" y="${y(lo + padY) + 5}" text-anchor="end" class="ax">${fmt(Math.round(lo + padY))}</text>
+    <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="#e3e6ea"/>
+    <text x="${L}" y="${H - 8}" class="ax">${fmtDate(series[0].date)}</text>
+    <text x="${W - R}" y="${H - 8}" text-anchor="end" class="ax">${fmtDate(last.date)}</text>`;
+  return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="กราฟมูลค่าเทียบเงินต้น">
+    ${axis}
+    <polygon points="${area}" fill="${col}" opacity="0.13"/>
+    <polyline points="${pts("cost").join(" ")}" fill="none" stroke="#9aa3ad" stroke-width="${mini ? 2 : 2.5}" stroke-dasharray="7 6"/>
+    <polyline points="${pts("value").join(" ")}" fill="none" stroke="${col}" stroke-width="${mini ? 3 : 3.5}" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="${mini ? 4.5 : 6}" fill="${col}"/>
+  </svg>`;
+}
+function growthCard(p) {
+  const all = growthSeries(p.holdings, "all");
+  if (all.length < 2) {
+    return p.holdings.length ? `
+  <section class="card">
+    <h2>🌱 เงินลงทุนของฉันโตแค่ไหน</h2>
+    <p class="muted" style="margin:0">กราฟจะขึ้นเมื่อมีมูลค่าอย่างน้อย 2 วัน ถ้าตั้งให้แอปอัปเดตมูลค่าเอง กราฟจะยาวขึ้นทุกวัน</p>
+  </section>` : "";
+  }
+  const range = CHART_RANGES.some((r) => r.id === ui.chartRange) ? ui.chartRange : "all";
+  const s = range === "all" ? all : growthSeries(p.holdings, range);
+  const first = s[0], last = s[s.length - 1];
+  const grow = last.value - last.cost;
+  const delta = grow - (first.value - first.cost);
+  const msg = grow >= 0
+    ? `ตอนนี้เงินงอกขึ้นมา <b class="pos">+${fmt(grow)}</b> บาท จากเงินต้น ${fmt(last.cost)} บาท`
+    : `ตอนนี้มูลค่าน้อยกว่าเงินต้น <b class="neg">${fmt(-grow)}</b> บาท ราคาขึ้นลงได้เป็นเรื่องปกติ ใจเย็นๆ นะ`;
+  const since = s.length >= 2 && Math.abs(delta) >= 0.005
+    ? `<br>ตั้งแต่ ${fmtDate(first.date)} เงินงอก${delta >= 0 ? `เพิ่มขึ้น <b class="pos">${fmt(delta)}</b>` : `ลดลง <b class="neg">${fmt(-delta)}</b>`} บาท`
+    : "";
+  return `
+  <section class="card">
+    <h2>🌱 เงินลงทุนของฉันโตแค่ไหน</h2>
+    <div class="chips range-chips">
+      ${CHART_RANGES.map((r) => `<button type="button" class="chip${r.id === range ? " selected" : ""}" data-action="chartRange" data-r="${r.id}">${r.label}</button>`).join("")}
+    </div>
+    <div class="chart">${lineChart(s) || `<p class="muted">ช่วงนี้ยังมีข้อมูลไม่พอ ลองเลือก "ทั้งหมด"</p>`}</div>
+    <div class="chart-legend small"><span><i style="background:${grow >= 0 ? "#2e9e5b" : "#e5484d"}"></i>มูลค่า</span><span><i class="dash"></i>เงินต้นที่ลงไป</span></div>
+    <p style="margin:8px 0 0">${msg}${since}</p>
+  </section>`;
+}
+
 function viewInvest(p) {
   const T = totals(p);
   const gain = T.invest - T.cost;
   const gainPct = T.cost > 0 ? (gain / T.cost) * 100 : 0;
   const byType = {};
   p.holdings.forEach((h) => (byType[h.type] = (byType[h.type] || 0) + h.value));
+  const hasManual = p.holdings.some((h) => !isAuto(h));
+  const hasAuto = p.holdings.some(isAuto);
   return `
   <section class="card">
     <h2>📈 เงินลงทุนของฉัน</h2>
@@ -981,9 +1251,11 @@ function viewInvest(p) {
     </div>
     <div class="h-actions" style="justify-content:center;margin-top:16px">
       <button data-action="addHolding">➕ เพิ่มการลงทุน</button>
-      ${p.holdings.length ? `<button class="ghost" data-action="revalueAll">🔄 อัปเดตมูลค่าทั้งหมด</button>` : ""}
+      ${hasAuto ? `<button class="ghost" data-action="refreshPrices">🔄 ดึงราคาล่าสุด</button>` : ""}
+      ${hasManual ? `<button class="ghost" data-action="revalueAll">✍️ อัปเดตมูลค่าที่กรอกเอง</button>` : ""}
     </div>
   </section>
+  ${growthCard(p)}
   ${p.holdings.length ? `
   <section class="card">
     <h2>🥧 ลงทุนในอะไรบ้าง</h2>
@@ -1001,11 +1273,25 @@ function viewInvest(p) {
   </section>`;
 }
 
+// บรรทัดราคาของการลงทุนที่อัปเดตเอง
+function autoLine(h) {
+  const m = MARKETS[h.market];
+  const lp = latestPrice(h.code);
+  if (!lp) {
+    const why = !sync.url ? "ยังไม่ได้เชื่อม Google Sheet" : priceCache.err ? "ยังดึงราคาไม่สำเร็จ" : "รอราคาจาก Google Sheet";
+    return `<div class="auto-line">🔄 อัปเดตเอง · <b>${esc(h.code)}</b> · ${fmtUnits(h.units)} ${m.unit} · <span class="neg">${why}</span></div>`;
+  }
+  const fx = m.cur === "USD" ? latestPrice(FX_CODE) : null;
+  return `<div class="auto-line">🔄 อัปเดตเอง · <b>${esc(h.code)}</b> · ${fmtUnits(h.units)} ${m.unit} × ${fmtUnits(lp.price)} ${m.cur === "USD" ? "ดอลลาร์" : "บาท"}
+    ${fx ? ` · 1 ดอลลาร์ = ${fmtUnits(fx.price)} บาท` : ""}<br><span class="muted">ราคาวันที่ ${fmtDate(lp.date)}</span></div>`;
+}
 function holdingCard(h) {
   const t = catOf(INVEST_TYPES, h.type);
   const r = RISK[t.risk];
   const gain = h.value - h.cost;
   const gainPct = h.cost > 0 ? (gain / h.cost) * 100 : 0;
+  const auto = isAuto(h);
+  const chart = lineChart(growthSeries([h], "all"), { mini: true });
   return `
   <section class="card holding" style="border-left-color:${r.color}">
     <div class="w-head">
@@ -1017,20 +1303,21 @@ function holdingCard(h) {
       <div>มูลค่าตอนนี้<b>${fmt(h.value)}</b></div>
       <div>กำไร/ขาดทุน<b class="${gain >= 0 ? "pos" : "neg"}">${gain >= 0 ? "+" : ""}${fmt(gain)} (${gainPct.toFixed(1)}%)</b></div>
     </div>
-    ${h.history && h.history.length > 1 ? `<div class="small muted">อัปเดตมูลค่าล่าสุด ${fmtDate(h.history[h.history.length - 1].date)}</div>` : ""}
+    ${auto ? autoLine(h) : h.history && h.history.length > 1 ? `<div class="small muted">อัปเดตมูลค่าล่าสุด ${fmtDate(h.history[h.history.length - 1].date)}</div>` : ""}
+    ${chart ? `<div class="chart mini">${chart}</div>` : ""}
     <div class="h-actions" style="margin-top:10px">
       <button class="small" data-action="topup" data-id="${h.id}">➕ ลงเงินเพิ่ม</button>
-      <button class="small ghost" data-action="revalue" data-id="${h.id}">🔄 อัปเดตมูลค่า</button>
+      ${auto ? `<button class="small ghost" data-action="refreshPrices">🔄 ดึงราคาล่าสุด</button>` : `<button class="small ghost" data-action="revalue" data-id="${h.id}">🔄 อัปเดตมูลค่า</button>`}
       <button class="small ghost" data-action="withdrawH" data-id="${h.id}">💰 ถอน/ขาย</button>
-      <button class="small ghost" data-action="renameHolding" data-id="${h.id}">✏️ แก้ชื่อ</button>
+      <button class="small ghost" data-action="renameHolding" data-id="${h.id}">✏️ แก้ไข</button>
       <button class="small ghost" data-action="delHolding" data-id="${h.id}">🗑️ ลบ</button>
     </div>
   </section>`;
 }
 
 // ---------- ตั้งค่า ----------
-// build.ps1 ใส่วันเวลาที่สร้างแอปแทน 20261127140848 เช่น 20261127093000 -> 27/11/2026 09:30
-const APP_VERSION = "20261127140848";
+// build.ps1 ใส่วันเวลาที่สร้างแอปแทน 20261209131733 เช่น 20261127093000 -> 27/11/2026 09:30
+const APP_VERSION = "20261209131733";
 function appVersionText() {
   const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/.exec(APP_VERSION);
   return m ? `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}` : "ทดลอง";
@@ -1317,6 +1604,32 @@ function openWalletForm(id) {
 }
 
 // ---------- การลงทุน ----------
+// ตัวเลือก "ให้แอปอัปเดตมูลค่าเองไหม"
+const autoChips = () => [
+  { value: "", label: "✍️ กรอกมูลค่าเอง<small>เงินฝาก สลาก ทอง ฯลฯ</small>" },
+  ...Object.entries(MARKETS).map(([id, m]) => ({ value: id, label: `${m.emoji} ${m.name}<small>อัปเดตเองทุกวัน</small>` })),
+];
+// เดารหัสจากชื่อ (ชื่อที่เป็นรหัสอยู่แล้ว เช่น VOO, K-WORLDX) และเดาตลาด
+function guessCode(h) {
+  const n = String(h.name || "").trim().toUpperCase();
+  return /^[A-Z0-9][A-Z0-9.\-]{0,29}$/.test(n) ? n : "";
+}
+function guessMarket(h) {
+  const code = guessCode(h);
+  if (!code || !["fund", "stock", "other"].includes(h.type)) return "";
+  return /^[A-Z]{1,5}$/.test(code) ? "us" : "thfund";
+}
+// ตรวจช่องรหัส/หน่วยของแบบอัปเดตเอง คืนข้อความผิดพลาด หรือ "" ถ้าใช้ได้
+function checkAutoFields(v, fallbackName) {
+  if (!v.market) return "";
+  const code = normCode(v.code || fallbackName);
+  if (!code) return "ใส่รหัสด้วยนะ เช่น K-WORLDX หรือ VOO";
+  if (!(v.units > 0)) return `ใส่จำนวน${MARKETS[v.market].unit}ที่ถืออยู่ด้วยนะ (ดูได้จากแอปลงทุน)`;
+  v.code = code;
+  return "";
+}
+const unitName = (h) => (MARKETS[h.market] ? MARKETS[h.market].unit : "หน่วย");
+
 function openAddHolding() {
   const p = cur();
   const bal = walletBalances(p);
@@ -1326,6 +1639,9 @@ function openAddHolding() {
     fields: [
       { id: "type", label: "ลงทุนในอะไร?", type: "chips", options: INVEST_TYPES.map((t) => ({ value: t.id, label: `${t.emoji} ${t.name}` })), value: "savings" },
       { id: "name", label: "ตั้งชื่อ (ตั้งได้ตามใจ แก้ทีหลังได้)", type: "text", max: 40, placeholder: "เช่น MEGA10AI-A, หุ้น NVDA, สลากออมสิน" },
+      { id: "market", label: "ให้แอปอัปเดตมูลค่าเองไหม?", type: "chips", options: autoChips(), value: "" },
+      { id: "code", label: "รหัส (เฉพาะแบบอัปเดตเอง ถ้าชื่อเป็นรหัสอยู่แล้วไม่ต้องใส่)", type: "text", max: 30, placeholder: "เช่น K-WORLDX, MEGA10AI-A, VOO, NVDA" },
+      { id: "units", label: "ถือกี่หน่วย/กี่หุ้น? (เฉพาะแบบอัปเดตเอง ดูจากแอปลงทุน)", type: "number", placeholder: "เช่น 152.3456" },
       { id: "value", label: "มูลค่าตอนนี้ (บาท)", type: "number", big: true, placeholder: "0" },
       { id: "info", type: "info", label: "ดูมูลค่าและกำไรได้จากแอปลงทุน ถ้าเพิ่งซื้อวันนี้ ไม่ต้องใส่กำไร" },
       { id: "gainType", label: "ตอนนี้กำไรหรือขาดทุน?", type: "chips", options: [{ value: "gain", label: "📈 กำไร" }, { value: "loss", label: "📉 ขาดทุน" }], value: "gain" },
@@ -1335,6 +1651,8 @@ function openAddHolding() {
     ],
     onSubmit: (v) => {
       if (!v.name) return "ตั้งชื่อการลงทุนด้วยนะ";
+      const autoErr = checkAutoFields(v, v.name);
+      if (autoErr) return autoErr;
       if (!(v.value > 0)) return "ใส่มูลค่าตอนนี้ก่อนนะ";
       const gain = isNaN(v.gain) ? 0 : Math.abs(v.gain) * (v.gainType === "loss" ? -1 : 1);
       const cost = Math.round((v.value - gain) * 100) / 100;
@@ -1350,11 +1668,15 @@ function openAddHolding() {
         }
       }
       const start = v.start || todayISO();
-      const h = { id: uid(), type: v.type, name: v.name, cost, value: v.value, start, history: [{ date: start, value: v.value }] };
+      const h = { id: uid(), type: v.type, name: v.name, cost, value: v.value, start, history: [] };
+      if (v.market) Object.assign(h, { market: v.market, code: v.code, units: v.units });
+      addPoint(h, start);
       p.holdings.push(h);
+      applyPrices(p);
       // amount = เงินที่ออกจากกระเป๋า, costPart/valuePart ใช้ย้อนกลับตอนลบรายการ
-      addTx(p, { type: "invest", amount: take, costPart: cost, valuePart: v.value, wallet: v.from, holding: h.id, note: "", date: start });
-      toast("เพิ่มการลงทุนแล้ว 📈");
+      addTx(p, { type: "invest", amount: take, costPart: cost, valuePart: v.value, units: v.market ? v.units : undefined, wallet: v.from, holding: h.id, note: "", date: start });
+      toast(v.market ? "เพิ่มการลงทุนแล้ว 📈 แอปจะอัปเดตมูลค่าให้เอง" : "เพิ่มการลงทุนแล้ว 📈");
+      if (v.market) fetchPrices(true);
     },
   });
 }
@@ -1362,18 +1684,24 @@ function openTopup(id) {
   const p = cur();
   const h = p.holdings.find((x) => x.id === id);
   const bal = walletBalances(p);
+  const auto = isAuto(h);
+  const fields = [
+    { id: "amount", label: "ลงเพิ่มกี่บาท?", type: "number", big: true, placeholder: "0" },
+    { id: "from", label: "เอาเงินมาจากไหน?", type: "chips", options: walletChips(p, bal, [{ value: "", label: "ไม่หักจากกระเป๋า" }]), value: p.wallets[3] ? p.wallets[3].id : "" },
+  ];
+  if (auto) fields.splice(1, 0, { id: "units", label: `ได้${unitName(h)}เพิ่มกี่${unitName(h)}? (ดูจากแอปลงทุน)`, type: "number", placeholder: "เช่น 12.3456" });
   openForm({
     title: `➕ ลงเงินเพิ่มใน ${esc(h.name)}`,
-    fields: [
-      { id: "amount", label: "ลงเพิ่มกี่บาท?", type: "number", big: true, placeholder: "0" },
-      { id: "from", label: "เอาเงินมาจากไหน?", type: "chips", options: walletChips(p, bal, [{ value: "", label: "ไม่หักจากกระเป๋า" }]), value: p.wallets[3] ? p.wallets[3].id : "" },
-    ],
+    fields,
     onSubmit: (v) => {
       if (!(v.amount > 0)) return "ใส่จำนวนเงินก่อนนะ";
+      if (auto && !(v.units > 0)) return `ใส่จำนวน${unitName(h)}ที่ได้เพิ่มด้วยนะ`;
       if (v.from && v.amount > bal[v.from] + 0.001) return `กระเป๋านี้มีเงินแค่ ${fmt(bal[v.from])} บาท`;
       h.cost += v.amount; h.value += v.amount;
-      h.history.push({ date: todayISO(), value: h.value });
-      addTx(p, { type: "invest", amount: v.amount, wallet: v.from, holding: h.id, note: "ลงเงินเพิ่ม", date: todayISO() });
+      if (auto) h.units = Math.round(((Number(h.units) || 0) + v.units) * 1e6) / 1e6;
+      addPoint(h);
+      applyPrices(p);
+      addTx(p, { type: "invest", amount: v.amount, units: auto ? v.units : undefined, wallet: v.from, holding: h.id, note: "ลงเงินเพิ่ม", date: todayISO() });
       toast("ลงเงินเพิ่มแล้ว");
     },
   });
@@ -1391,33 +1719,35 @@ function openRevalue(id) {
       if (isNaN(v.value) || v.value < 0) return "ใส่มูลค่าให้ถูกต้องนะ";
       const diff = v.value - h.value;
       h.value = v.value;
-      h.history.push({ date: todayISO(), value: v.value });
+      addPoint(h);
       save();
       toast(diff >= 0 ? `มูลค่าเพิ่มขึ้น ${fmt(diff)} บาท 🎉` : `มูลค่าลดลง ${fmt(-diff)} บาท`);
     },
   });
 }
-// อัปเดตมูลค่าทุกการลงทุนพร้อมกัน (เช่น ดูยอดจากแอปลงทุนแล้วกรอกทีเดียว)
+// อัปเดตมูลค่าทุกการลงทุนที่กรอกเองพร้อมกัน (ตัวที่อัปเดตเองไม่ต้องกรอก)
 function openRevalueAll() {
   const p = cur();
-  const T = totals(p);
+  const manual = p.holdings.filter((h) => !isAuto(h));
+  const autos = p.holdings.filter(isAuto);
   openForm({
     title: "🔄 อัปเดตมูลค่าทั้งหมด",
     fields: [
-      { type: "info", label: `มูลค่ารวมล่าสุด ${fmt(T.invest)} บาท<br>ดูมูลค่าตอนนี้จากแอปลงทุน แล้วกรอกของแต่ละตัว ตัวไหนไม่เปลี่ยนไม่ต้องแก้` },
-      ...p.holdings.map((h) => ({ id: "v_" + h.id, label: `${catOf(INVEST_TYPES, h.type).emoji} ${esc(h.name)} (บาท)`, type: "number", value: h.value })),
+      { type: "info", label: `มูลค่ารวมล่าสุด ${fmt(sum(manual.map((h) => h.value)))} บาท<br>ดูมูลค่าตอนนี้จากแอปลงทุน แล้วกรอกของแต่ละตัว ตัวไหนไม่เปลี่ยนไม่ต้องแก้` +
+        (autos.length ? `<br>อัปเดตเองอยู่แล้ว ไม่ต้องกรอก: ${autos.map((h) => esc(h.name)).join(", ")}` : "") },
+      ...manual.map((h) => ({ id: "v_" + h.id, label: `${catOf(INVEST_TYPES, h.type).emoji} ${esc(h.name)} (บาท)`, type: "number", value: h.value })),
     ],
     onSubmit: (v) => {
-      const bad = p.holdings.find((h) => isNaN(v["v_" + h.id]) || v["v_" + h.id] < 0);
+      const bad = manual.find((h) => isNaN(v["v_" + h.id]) || v["v_" + h.id] < 0);
       if (bad) return `ใส่มูลค่าของ ${bad.name} ให้ถูกต้องนะ`;
       let before = 0, after = 0;
-      p.holdings.forEach((h) => {
+      manual.forEach((h) => {
         const nv = v["v_" + h.id];
         before += h.value;
         after += nv;
         if (Math.abs(nv - h.value) > 0.001) {
           h.value = nv;
-          h.history.push({ date: todayISO(), value: nv });
+          addPoint(h);
         }
       });
       save();
@@ -1426,21 +1756,39 @@ function openRevalueAll() {
     },
   });
 }
+// แก้ชื่อ ประเภท และการอัปเดตอัตโนมัติ (รหัส + จำนวนหน่วย)
 function openRenameHolding(id) {
   const p = cur();
   const h = p.holdings.find((x) => x.id === id);
+  const market = isAuto(h) ? h.market : guessMarket(h);
   openForm({
-    title: "✏️ แก้ชื่อการลงทุน",
+    title: "✏️ แก้ไขการลงทุน",
     fields: [
-      { id: "name", label: "ชื่อใหม่", type: "text", max: 40, value: h.name },
+      { id: "name", label: "ชื่อ", type: "text", max: 40, value: h.name },
       { id: "type", label: "ประเภท", type: "chips", options: INVEST_TYPES.map((t) => ({ value: t.id, label: `${t.emoji} ${t.name}` })), value: h.type },
+      { id: "market", label: "ให้แอปอัปเดตมูลค่าเองไหม?", type: "chips", options: autoChips(), value: market },
+      { id: "code", label: "รหัส (เฉพาะแบบอัปเดตเอง)", type: "text", max: 30, value: h.code || guessCode(h), placeholder: "เช่น K-WORLDX, VOO" },
+      { id: "units", label: "ถือกี่หน่วย/กี่หุ้น? (เฉพาะแบบอัปเดตเอง ดูจากแอปลงทุน)", type: "number", value: isAuto(h) ? h.units : "", placeholder: "เช่น 152.3456" },
+      { type: "info", label: "แบบอัปเดตเอง: แอปจะคิดมูลค่า = จำนวนหน่วย × ราคาล่าสุด ต้องเชื่อม Google Sheet ไว้ก่อน" },
     ],
     onSubmit: (v) => {
       if (!v.name) return "ตั้งชื่อด้วยนะ";
+      const autoErr = checkAutoFields(v, v.name);
+      if (autoErr) return autoErr;
+      const wasAuto = isAuto(h);
       h.name = v.name;
       h.type = v.type || h.type;
+      if (v.market) {
+        const changed = !wasAuto || h.market !== v.market || h.code !== v.code || Math.abs((Number(h.units) || 0) - v.units) > 1e-9;
+        Object.assign(h, { market: v.market, code: v.code, units: v.units });
+        if (changed) { addPoint(h); applyPrices(p); }
+      } else if (wasAuto) {
+        delete h.market; delete h.code; delete h.units;
+        addPoint(h);
+      }
       save();
-      toast("แก้ชื่อแล้ว");
+      toast(v.market ? "บันทึกแล้ว แอปจะอัปเดตมูลค่าให้เอง ✓" : "บันทึกแล้ว");
+      if (v.market) fetchPrices(true);
     },
   });
 }
@@ -1448,22 +1796,35 @@ function openWithdrawH(id) {
   const p = cur();
   const h = p.holdings.find((x) => x.id === id);
   const bal = walletBalances(p);
+  const auto = isAuto(h);
+  const fields = [
+    { id: "info", type: "info", label: `มูลค่าตอนนี้ ${fmt(h.value)} บาท${auto ? ` · ถืออยู่ ${fmtUnits(h.units)} ${unitName(h)}` : ""}` },
+    { id: "amount", label: "ถอนออกมากี่บาท?", type: "number", big: true, placeholder: "0" },
+    { id: "to", label: "เอาเงินเข้ากระเป๋าไหน?", type: "chips", options: walletChips(p, bal), value: p.wallets[1] ? p.wallets[1].id : p.wallets[0].id },
+  ];
+  if (auto) fields.splice(2, 0, { id: "units", label: `ขายไปกี่${unitName(h)}? (ดูจากแอปลงทุน)`, type: "number", placeholder: "เช่น 10" });
   openForm({
     title: `💰 ถอน/ขาย ${esc(h.name)}`,
-    fields: [
-      { id: "info", type: "info", label: `มูลค่าตอนนี้ ${fmt(h.value)} บาท` },
-      { id: "amount", label: "ถอนออกมากี่บาท?", type: "number", big: true, placeholder: "0" },
-      { id: "to", label: "เอาเงินเข้ากระเป๋าไหน?", type: "chips", options: walletChips(p, bal), value: p.wallets[1] ? p.wallets[1].id : p.wallets[0].id },
-    ],
+    fields,
     submit: "ถอนเงิน",
     onSubmit: (v) => {
       if (!(v.amount > 0)) return "ใส่จำนวนเงินก่อนนะ";
-      if (v.amount > h.value + 0.001) return `ถอนได้ไม่เกิน ${fmt(h.value)} บาท`;
-      const costPart = h.value > 0 ? h.cost * (v.amount / h.value) : 0;
+      let costPart;
+      if (auto) {
+        const held = Number(h.units) || 0;
+        if (!(v.units > 0)) return `ใส่จำนวน${unitName(h)}ที่ขายด้วยนะ`;
+        if (v.units > held + 1e-9) return `ขายได้ไม่เกิน ${fmtUnits(held)} ${unitName(h)}`;
+        costPart = held > 0 ? h.cost * (v.units / held) : 0;
+        h.units = Math.max(0, Math.round((held - v.units) * 1e6) / 1e6);
+      } else {
+        if (v.amount > h.value + 0.001) return `ถอนได้ไม่เกิน ${fmt(h.value)} บาท`;
+        costPart = h.value > 0 ? h.cost * (v.amount / h.value) : 0;
+      }
       h.cost = Math.max(0, h.cost - costPart);
       h.value = Math.max(0, h.value - v.amount);
-      h.history.push({ date: todayISO(), value: h.value });
-      addTx(p, { type: "withdraw", amount: v.amount, wallet: v.to, holding: h.id, costPart, note: "", date: todayISO() });
+      addPoint(h);
+      applyPrices(p);
+      addTx(p, { type: "withdraw", amount: v.amount, units: auto ? v.units : undefined, wallet: v.to, holding: h.id, costPart, note: "", date: todayISO() });
       toast("ถอนเงินเข้ากระเป๋าแล้ว");
     },
   });
@@ -1503,7 +1864,14 @@ function changeParent() {
 //  ปุ่มต่างๆ
 // =====================================================================
 const ACTIONS = {
-  tab: (d) => { ui.tab = d.tab; render(); window.scrollTo(0, 0); },
+  tab: (d) => { ui.tab = d.tab; render(); window.scrollTo(0, 0); if (d.tab === "invest") fetchPrices(false); },
+  chartRange: (d) => { ui.chartRange = d.r; render(); },
+  refreshPrices: () => {
+    if (!sync.url) { toast("ยังไม่ได้เชื่อม Google Sheet ให้ผู้ปกครองเชื่อมในหน้า ⚙️ ตั้งค่า"); return; }
+    if (!navigator.onLine) { toast("ยังไม่มีอินเทอร์เน็ต"); return; }
+    toast("กำลังดึงราคาล่าสุด...");
+    fetchPrices(true).then((ok) => toast(ok ? "อัปเดตราคาแล้ว ✓" : "ยังดึงราคาไม่สำเร็จ ลองใหม่ภายหลัง"));
+  },
   income: (d) => openIncomeForm(d.wallet),
   expense: (d) => openExpenseForm(d.wallet),
   transfer: (d) => openTransferForm(d.wallet),
@@ -1517,8 +1885,13 @@ const ACTIONS = {
     if (h && t.type === "invest") {
       h.cost = Math.max(0, h.cost - (t.costPart ?? t.amount));
       h.value = Math.max(0, h.value - (t.valuePart ?? t.amount));
+      if (isAuto(h) && t.units > 0) h.units = Math.max(0, Math.round(((Number(h.units) || 0) - t.units) * 1e6) / 1e6);
     }
-    if (h && t.type === "withdraw") { h.cost += t.costPart || 0; h.value += t.amount; }
+    if (h && t.type === "withdraw") {
+      h.cost += t.costPart || 0; h.value += t.amount;
+      if (isAuto(h) && t.units > 0) h.units = Math.round(((Number(h.units) || 0) + t.units) * 1e6) / 1e6;
+    }
+    if (h && (t.type === "invest" || t.type === "withdraw")) { addPoint(h); applyPrices(p); }
     p.tx = p.tx.filter((x) => x.id !== d.id);
     save(); render(); toast("ลบรายการแล้ว");
   },
@@ -1708,9 +2081,10 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
 }
 // ส่งข้อมูลเข้า Google Sheet: ตอนเปิดแอป ตอนกลับมาที่แอป และตอนอินเทอร์เน็ตกลับมา
 if (sync.url) setTimeout(sendToSheet, SYNC_DELAY_MS);
-window.addEventListener("online", () => { if (sync.url && sync.dirty) sendToSheet(); });
+window.addEventListener("online", () => { if (sync.url && sync.dirty) sendToSheet(); fetchPrices(false); });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && sync.url && sync.dirty) sendToSheet();
+  if (document.visibilityState === "visible") fetchPrices(false);
 });
 // ขอให้เบราว์เซอร์เก็บข้อมูลถาวร ไม่ลบเองเมื่อพื้นที่เต็ม
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
